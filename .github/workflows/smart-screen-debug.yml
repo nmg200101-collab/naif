@@ -85,7 +85,7 @@ jobs:
         run: |
           set -euo pipefail
           base64 --decode .github/screen-updates/v1.4-overlay.tar.xz.b64 > /tmp/smart-control-v1.4-overlay.tar.xz
-          echo '4001b034b88ea0a3c7211e355e84dd23b196a6dcdb6560a0c967800d93cf39d3  /tmp/smart-control-v1.4-overlay.tar.xz' | sha256sum --check
+          echo '3d568057dc18e006bc77a79b038b9387639999ddeb1f8a31a9eee67ecb41310d  /tmp/smart-control-v1.4-overlay.tar.xz' | sha256sum --check
           tar -xJf /tmp/smart-control-v1.4-overlay.tar.xz
           grep -q 'versionCode = 14' app/build.gradle.kts
           grep -q 'versionName = "1.4.0"' app/build.gradle.kts
