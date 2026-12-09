@@ -1,7 +1,7 @@
-name: Smart Control V1.5.0 VPN Performance APK
+name: Smart Control V1.6.0 Background Accuracy APK
 on:
   push:
-    branches: [build/smart-control-v1.5.0]
+    branches: [build/smart-control-v1.6.0]
   workflow_dispatch:
 jobs:
   build:
@@ -101,12 +101,20 @@ jobs:
           grep -q 'versionName = "1.5.0"' app/build.gradle.kts
           grep -q 'tunnelWorker' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
           if grep -q '"internet" to listOf("الأقسام"' app/src/main/java/com/smartscreen/control/MainActivity.kt; then exit 1; fi
+      - name: Apply V1.6.0 foreground accuracy and seamless VPN handover
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/screen-updates/v1.6-foreground-and-seamless.py
+          grep -q 'versionCode = 16' app/build.gradle.kts
+          grep -q 'ForegroundDetectionService' app/src/main/AndroidManifest.xml
+          grep -q 'setBlocking(true)' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
       - name: Unit tests and compile APK
         run: gradle :app:testDebugUnitTest :app:assembleDebug --stacktrace --no-daemon
       - name: Store installable debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: SmartControl-v1.5.0-rc1-apk
+          name: SmartControl-v1.6.0-rc1-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 7
@@ -116,16 +124,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p downloads
-          cp app/build/outputs/apk/debug/app-debug.apk downloads/SmartControl-V1.5.0-RC1.apk
-          sha256sum downloads/SmartControl-V1.5.0-RC1.apk > downloads/SmartControl-V1.5.0-RC1.apk.sha256
-          python3 -c 'import zipfile; z=zipfile.ZipFile("downloads/SmartControl-V1.5.0-RC1-APK.zip","w",zipfile.ZIP_DEFLATED,9); z.write("downloads/SmartControl-V1.5.0-RC1.apk",arcname="SmartControl-V1.5.0-RC1.apk"); z.close()'
-          sha256sum downloads/SmartControl-V1.5.0-RC1-APK.zip > downloads/SmartControl-V1.5.0-RC1-APK.zip.sha256
+          cp app/build/outputs/apk/debug/app-debug.apk downloads/SmartControl-V1.6.0-RC1.apk
+          sha256sum downloads/SmartControl-V1.6.0-RC1.apk > downloads/SmartControl-V1.6.0-RC1.apk.sha256
+          python3 -c 'import zipfile; z=zipfile.ZipFile("downloads/SmartControl-V1.6.0-RC1-APK.zip","w",zipfile.ZIP_DEFLATED,9); z.write("downloads/SmartControl-V1.6.0-RC1.apk",arcname="SmartControl-V1.6.0-RC1.apk"); z.close()'
+          sha256sum downloads/SmartControl-V1.6.0-RC1-APK.zip > downloads/SmartControl-V1.6.0-RC1-APK.zip.sha256
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add downloads/SmartControl-V1.5.0-RC1.apk downloads/SmartControl-V1.5.0-RC1.apk.sha256 downloads/SmartControl-V1.5.0-RC1-APK.zip downloads/SmartControl-V1.5.0-RC1-APK.zip.sha256
+          git add downloads/SmartControl-V1.6.0-RC1.apk downloads/SmartControl-V1.6.0-RC1.apk.sha256 downloads/SmartControl-V1.6.0-RC1-APK.zip downloads/SmartControl-V1.6.0-RC1-APK.zip.sha256
           if ! git diff --cached --quiet; then
-            git commit -m "build: publish Smart Control v1.5.0 RC APK [skip ci]"
-            git push origin HEAD:build/smart-control-v1.5.0
+            git commit -m "build: publish Smart Control v1.6.0 RC APK [skip ci]"
+            git push origin HEAD:build/smart-control-v1.6.0
           fi
 
       - name: Publish stable GitHub Release installer (pre-release)
@@ -135,9 +143,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="smart-control-v1.5.0-rc1"
+          TAG="smart-control-v1.6.0-rc1"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" downloads/SmartControl-V1.5.0-RC1.apk downloads/SmartControl-V1.5.0-RC1.apk.sha256 downloads/SmartControl-V1.5.0-RC1-APK.zip downloads/SmartControl-V1.5.0-RC1-APK.zip.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$TAG" downloads/SmartControl-V1.6.0-RC1.apk downloads/SmartControl-V1.6.0-RC1.apk.sha256 downloads/SmartControl-V1.6.0-RC1-APK.zip downloads/SmartControl-V1.6.0-RC1-APK.zip.sha256 --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" downloads/SmartControl-V1.5.0-RC1.apk downloads/SmartControl-V1.5.0-RC1.apk.sha256 downloads/SmartControl-V1.5.0-RC1-APK.zip downloads/SmartControl-V1.5.0-RC1-APK.zip.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "التحكم الذكي 1.5.0 · تحسين سلاسة ودقة الحظر" --notes-file RELEASE_NOTES_V1.5.0.md --prerelease
+            gh release create "$TAG" downloads/SmartControl-V1.6.0-RC1.apk downloads/SmartControl-V1.6.0-RC1.apk.sha256 downloads/SmartControl-V1.6.0-RC1-APK.zip downloads/SmartControl-V1.6.0-RC1-APK.zip.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "التحكم الذكي 1.6.0 · إصلاح حظر الخلفية" --notes-file RELEASE_NOTES_V1.6.0.md --prerelease
           fi
