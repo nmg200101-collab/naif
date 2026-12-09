@@ -1,0 +1,106 @@
+name: Smart Control V1.7 Source Inspection
+on:
+  push:
+    branches: [build/smart-control-v1.7.0]
+  workflow_dispatch:
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract verified source
+        run: tar -xJf source.tar.xz
+      - name: Apply v0.3.0 compact tools and native 3x3 pattern
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat .github/screen-updates/main.kt.xz.b64.part{1,2,3,4} | base64 --decode | xz --decompress > app/src/main/java/com/smartscreen/control/MainActivity.kt
+          echo 'd3a55120e17f6250f359520605cec83ff7d5459bdd78f32b1e8c951d316598b4  app/src/main/java/com/smartscreen/control/MainActivity.kt' | sha256sum --check
+          sed -i 's/fillViewport =/isFillViewport =/g' app/src/main/java/com/smartscreen/control/MainActivity.kt
+          sed -i -e 's/versionCode = 2/versionCode = 3/' -e 's/versionName = "0.2.0"/versionName = "0.3.0"/' app/build.gradle.kts
+      - name: Apply verified v0.4.0 native RTL premium dashboard
+        shell: bash
+        run: |
+          set -euo pipefail
+          base64 --decode .github/screen-updates/v0.4-overlay.tar.xz.b64 > /tmp/v0.4-overlay.tar.xz
+          echo '1cd46b6cca88171c6cfca019e82d4aa33984ca23f032b1030748c26a0213f0af  /tmp/v0.4-overlay.tar.xz' | sha256sum --check
+          tar -xJf /tmp/v0.4-overlay.tar.xz
+          grep -q 'التحكم الذكي' app/src/main/java/com/smartscreen/control/MainActivity.kt
+          grep -q 'android:label="التحكم الذكي"' app/src/main/AndroidManifest.xml
+          grep -q 'versionCode = 4' app/build.gradle.kts
+      - name: Apply V1.1.0 real internet dashboard and secure VPN blocker
+        shell: bash
+        run: |
+          set -euo pipefail
+          base64 --decode .github/screen-updates/v1.1-overlay.tar.xz.b64 > /tmp/smart-control-v1.1-overlay.tar.xz
+          echo 'd7b102a79e056aa45ff281ed51ad157e01ea4dadff8d267c30a34952e4513486  /tmp/smart-control-v1.1-overlay.tar.xz' | sha256sum --check
+          tar -xJf /tmp/smart-control-v1.1-overlay.tar.xz
+          grep -q 'versionCode = 11' app/build.gradle.kts
+          grep -q 'versionName = "1.1.0"' app/build.gradle.kts
+          grep -q 'InternetFirewallVpnService' app/src/main/AndroidManifest.xml
+          grep -q 'PACKAGE_USAGE_STATS' app/src/main/AndroidManifest.xml
+          grep -q 'التحكم الذكي' app/src/main/AndroidManifest.xml
+      - name: Apply V1.2.0 compact dashboard and per-transport rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          base64 --decode .github/screen-updates/v1.2-ui.patch.xz.b64 > /tmp/smart-control-v1.2-ui.patch.xz
+          echo 'c852178c0467a45b3d2cb2cb7ce2920a35ff0f458a049d1720ecc4fb94479a3f  /tmp/smart-control-v1.2-ui.patch.xz' | sha256sum --check
+          xz -dc /tmp/smart-control-v1.2-ui.patch.xz | patch -p1
+          sed -i 's/apply{action=InternetFirewallVpnService.ACTION_STOP/apply{this.action=InternetFirewallVpnService.ACTION_STOP/' app/src/main/java/com/smartscreen/control/MainActivity.kt
+          sed -i -e 's/versionCode = 11/versionCode = 12/' -e 's/versionName = "1.1.0"/versionName = "1.2.0"/' app/build.gradle.kts
+          grep -q 'versionCode = 12' app/build.gradle.kts
+          grep -q 'FirewallSelection.set' app/src/main/java/com/smartscreen/control/MainActivity.kt
+          grep -q 'getNetworkCapabilities' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
+      - name: Apply V1.4.0 unified network app selection and background settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          base64 --decode .github/screen-updates/v1.3-overlay.tar.xz.b64 > /tmp/smart-control-v1.3-overlay.tar.xz
+          echo '1070be2c33a054df85eeee897e56b5403cca2347a1cfa8df66959b8115e2fdfb  /tmp/smart-control-v1.3-overlay.tar.xz' | sha256sum --check
+          tar -xJf /tmp/smart-control-v1.3-overlay.tar.xz
+          grep -q 'versionCode = 13' app/build.gradle.kts
+          grep -q 'versionName = "1.3.0"' app/build.gradle.kts
+          grep -q 'renderInternetUnified' app/src/main/java/com/smartscreen/control/MainActivity.kt
+          grep -q 'TransportRuleBatch.update' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
+          test -f app/src/test/java/com/smartscreen/control/TransportRuleBatchTest.kt
+          sed -i '/private var hotspotPreferredSource = "mobile"/i\    private var internetMode = 2 // compatibility with legacy inactive view helpers' app/src/main/java/com/smartscreen/control/MainActivity.kt
+      - name: Apply V1.4.0 separate background and complete internet protection
+        shell: bash
+        run: |
+          set -euo pipefail
+          base64 --decode .github/screen-updates/v1.4-overlay.tar.xz.b64 > /tmp/smart-control-v1.4-overlay.tar.xz
+          echo '3d568057dc18e006bc77a79b038b9387639999ddeb1f8a31a9eee67ecb41310d  /tmp/smart-control-v1.4-overlay.tar.xz' | sha256sum --check
+          tar -xJf /tmp/smart-control-v1.4-overlay.tar.xz
+          grep -q 'versionCode = 14' app/build.gradle.kts
+          grep -q 'versionName = "1.4.0"' app/build.gradle.kts
+          grep -q 'renderInternetPolicyV14' app/src/main/java/com/smartscreen/control/MainActivity.kt
+          grep -q 'ForegroundAppTracker' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
+          test -f app/src/test/java/com/smartscreen/control/NetworkTargetRulesTest.kt
+      - name: Apply V1.5.0 internet navigation and VPN performance fixes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/screen-updates/v1.5-performance-and-accuracy.py
+          grep -q 'versionCode = 15' app/build.gradle.kts
+          grep -q 'versionName = "1.5.0"' app/build.gradle.kts
+          grep -q 'tunnelWorker' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
+          if grep -q '"internet" to listOf("الأقسام"' app/src/main/java/com/smartscreen/control/MainActivity.kt; then exit 1; fi
+      - name: Apply V1.6.0 foreground accuracy and seamless VPN handover
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/screen-updates/v1.6-foreground-and-seamless.py
+          grep -q 'versionCode = 16' app/build.gradle.kts
+          grep -q 'ForegroundDetectionService' app/src/main/AndroidManifest.xml
+          grep -q 'setBlocking(true)' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
+      - name: Package verified current source for audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip -qr smart-control-v1.6-current-source.zip app build.gradle.kts settings.gradle.kts gradle.properties
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smart-control-v1.6-current-source
+          path: smart-control-v1.6-current-source.zip
+          retention-days: 4
