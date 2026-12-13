@@ -33,6 +33,9 @@ internal class ExperimentalFixedTunUdpPump(
     private val active = AtomicBoolean(false)
     private val currentPolicy = AtomicReference(initial)
     private val writes = Any()
+    // All TUN writes share one wrapper. Creating/closing a wrapper for every
+    // packet risks closing the same underlying file descriptor unexpectedly.
+    private val tunOutput = FileOutputStream(tun.fileDescriptor)
 
     // Bounded queue: saturating under network load drops packets rather
     // than freezing the Android UI or growing memory without bounds.
@@ -83,7 +86,7 @@ internal class ExperimentalFixedTunUdpPump(
                                         currentPolicy.get().decision(owner) == PacketVerdict.FORWARD) {
                                         // A reply enters the TUN only if the
                                         // app is STILL authorized.
-                                        FileOutputStream(tun.fileDescriptor).write(reply)
+                                        tunOutput.write(reply)
                                     }
                                 }
                             }
