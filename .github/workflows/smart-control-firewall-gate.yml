@@ -133,6 +133,14 @@ jobs:
           grep -q 'versionCode = 19' app/build.gradle.kts
           grep -q 'enforcedPackages' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
           grep -q 'VPN غير نشط' app/src/main/java/com/smartscreen/control/MainActivity.kt
+      - name: Apply controlled VPN runtime repairs (not published)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/screen-updates/firewall-no-release-lifecycle-fix.py
+          test -f app/src/test/java/com/smartscreen/control/VpnPolicyLifecycleTest.kt
+          grep -q 'mustRecreate' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
+          grep -q 'scheduleRecovery()' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
       - name: Verify no release and run unit tests
         run: |
           set -euo pipefail
