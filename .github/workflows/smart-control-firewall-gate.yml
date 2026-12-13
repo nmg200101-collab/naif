@@ -141,6 +141,13 @@ jobs:
           test -f app/src/test/java/com/smartscreen/control/VpnPolicyLifecycleTest.kt
           grep -q 'mustRecreate' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
           grep -q 'scheduleRecovery()' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
+      - name: Apply screen-off and physical-network detection corrections
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/screen-updates/firewall-no-release-screen-network.py
+          grep -q 'screenStateReceiver' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
+          grep -q 'wifi && mobile -> "both"' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
       - name: Verify no release and run unit tests
         run: |
           set -euo pipefail
