@@ -44,8 +44,7 @@ internal object UdpTunPacketCodec {
     private fun finishChecksum(input: Long): Int {
         var sum = input
         while (sum > 65535L) sum = (sum and 0xffffL) + (sum ushr 16)
-        val answer = (sum.toInt().inv() and 0xffff)
-        return if (answer == 0) 0xffff else answer
+        return sum.toInt().inv() and 0xffff
     }
     private fun transportChecksum(version: Int, source: ByteArray, target: ByteArray, udp: ByteArray): Int {
         val pseudo = if (version == 4) ByteArray(12) else ByteArray(40)
@@ -116,7 +115,8 @@ internal object UdpTunPacketCodec {
         put16(udp, 2, flow.local.port)
         put16(udp, 4, udp.size)
         payload.copyInto(udp, 8)
-        put16(udp, 6, transportChecksum(flow.ipVersion, source, destination, udp))
+        val udpChecksum = transportChecksum(flow.ipVersion, source, destination, udp)
+        put16(udp, 6, if (udpChecksum == 0) 0xffff else udpChecksum)
 
         val packet = ByteArray(total.toInt())
         if (flow.ipVersion == 4) {
