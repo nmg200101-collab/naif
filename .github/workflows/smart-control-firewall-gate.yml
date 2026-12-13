@@ -3,6 +3,9 @@ on:
   push:
     branches: [fix/smart-control-background-enforcement-gated]
   workflow_dispatch:
+concurrency:
+  group: smart-control-firewall-gate
+  cancel-in-progress: true
 jobs:
   firewall-test:
     runs-on: ubuntu-latest
