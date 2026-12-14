@@ -151,10 +151,92 @@ jobs:
           python3 .github/screen-updates/firewall-no-release-screen-network.py
           grep -q 'screenStateReceiver' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
           grep -q 'wifi && mobile -> "both"' app/src/main/java/com/smartscreen/control/InternetFirewallVpnService.kt
+      - name: Apply foreground generation and keyguard guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          root=Path("app/src/main/java/com/smartscreen/control")
+          svc=root/"InternetFirewallVpnService.kt"
+          s=svc.read_text()
+          def change(a,b):
+              global s
+              if s.count(a)!=1: raise RuntimeError("Unexpected source: "+a[:80])
+              s=s.replace(a,b,1)
+          change("import android.app.Notification\n","import android.app.KeyguardManager\nimport android.app.Notification\n")
+          change("    private var lastPolicy: Set<String>? = null\n",'''    private var lastPolicy: Set<String>? = null
+              private var foregroundGeneration = 0L
+              private fun screenAllowsForeground(): Boolean {
+                  val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+                  val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+                  return power.isInteractive && !keyguard.isKeyguardLocked
+              }
+          ''')
+          change('''                Intent.ACTION_SCREEN_OFF -> {
+                              observedForeground = ""
+                              scheduleUpdate()
+                          }
+                          Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                              observedForeground = null''','''                Intent.ACTION_SCREEN_OFF, Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                              foregroundGeneration++
+                              ForegroundActivitySignal.invalidate()
+                              observedForeground = if (intent.action != Intent.ACTION_SCREEN_OFF && screenAllowsForeground()) null else ""''')
+          change("                pollingForeground = true\n                usageWorker.execute", "                pollingForeground = true\n                val generation = foregroundGeneration\n                usageWorker.execute")
+          change('''                        if (monitoring) {
+                                      if (observedForeground != observed) {
+                                          observedForeground = observed''','''                        if (monitoring && ForegroundPolicyGuard.acceptPoll(generation, foregroundGeneration)) {
+                                      val confirmed = ForegroundPolicyGuard.effective(screenAllowsForeground(), observed)
+                                      if (observedForeground != confirmed) {
+                                          observedForeground = confirmed''')
+          change('''                val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+                          val confirmed = if (power.isInteractive) observed else ""''','''                foregroundGeneration++
+                          val confirmed = ForegroundPolicyGuard.effective(screenAllowsForeground(), observed)''')
+          change("        handler.postDelayed(recompute, 110L)", "        handler.post(recompute)")
+          change('''        val foreground = if(backgroundRestricted.isNotEmpty()) observedForeground else null''','''        val foreground = if (backgroundRestricted.isNotEmpty())
+                      ForegroundPolicyGuard.effective(screenAllowsForeground(), observedForeground) else null''')
+          svc.write_text(s)
+          p=root/"ForegroundDetectionService.kt"
+          s=p.read_text()
+          change("    fun activated() { connected = true }",'''    fun activated() { connected = true }
+              fun invalidate() {
+                  activePackage = null
+                  lastChangeElapsed = 0L
+              }''')
+          p.write_text(s)
+          (root/"ForegroundPolicyGuard.kt").write_text('''package com.smartscreen.control
+          internal object ForegroundPolicyGuard {
+              fun acceptPoll(startGeneration: Long, currentGeneration: Long): Boolean =
+                  startGeneration == currentGeneration
+              fun effective(screenAllowsForeground: Boolean, observed: String?): String? =
+                  if (screenAllowsForeground) observed else ""
+          }
+          ''')
+          Path("app/src/test/java/com/smartscreen/control/ForegroundPolicyGuardTest.kt").write_text('''package com.smartscreen.control
+          import org.junit.Assert.*
+          import org.junit.Test
+          class ForegroundPolicyGuardTest {
+              @Test fun stalePollRejected() { assertFalse(ForegroundPolicyGuard.acceptPoll(4,5)) }
+              @Test fun currentPollAccepted() { assertTrue(ForegroundPolicyGuard.acceptPoll(5,5)) }
+              @Test fun lockedScreenBlocksAllSelectedApps() {
+                  assertEquals(setOf("a","b"),NetworkTargetRules.compute(emptySet(),setOf("a","b"),ForegroundPolicyGuard.effective(false,"a")))
+              }
+              @Test fun openAppOnlyExemptsItself() {
+                  assertEquals(setOf("b"),NetworkTargetRules.compute(emptySet(),setOf("a","b"),ForegroundPolicyGuard.effective(true,"a")))
+              }
+              @Test fun unknownForegroundNeverExempts() {
+                  assertEquals(setOf("a"),NetworkTargetRules.compute(emptySet(),setOf("a"),ForegroundPolicyGuard.effective(true,null)))
+              }
+              @Test fun fullBlockOverridesForeground() {
+                  assertEquals(setOf("a"),NetworkTargetRules.compute(setOf("a"),setOf("a"),ForegroundPolicyGuard.effective(true,"a")))
+              }
+          }
+          ''')
+          PY
       - name: Verify no release and run unit tests
         run: |
           set -euo pipefail
-          gradle :app:testDebugUnitTest --stacktrace --no-daemon
+          gradle :app:testDebugUnitTest :app:assembleDebug --stacktrace --no-daemon
       - name: Export checked source for private review
         shell: bash
         run: |
