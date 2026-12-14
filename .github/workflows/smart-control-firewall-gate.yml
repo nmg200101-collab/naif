@@ -233,6 +233,24 @@ jobs:
           }
           ''')
           PY
+      - name: Isolate private debug build
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("app/build.gradle.kts")
+          s = p.read_text()
+          marker = "    buildTypes {"
+          assert s.count(marker) == 1
+          s = s.replace(marker, marker + '\n        debug { applicationIdSuffix = ".firewalltest"; versionNameSuffix = "-firewalltest" }', 1)
+          p.write_text(s)
+          p = Path("app/src/main/AndroidManifest.xml")
+          s = p.read_text()
+          marker = 'android:label="التحكم الذكي"'
+          assert s.count(marker) == 1
+          p.write_text(s.replace(marker, 'android:label="التحكم الذكي - اختبار الحظر"', 1))
+          PY
       - name: Verify no release and run unit tests
         run: |
           set -euo pipefail
@@ -247,3 +265,18 @@ jobs:
           name: verified-firewall-source
           path: verified-firewall-source.zip
           retention-days: 3
+      - name: Upload isolated debug APK for device verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart-control-firewall-test-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart-control-firewall-test-reports
+          path: app/build/test-results/testDebugUnitTest/*.xml
+          if-no-files-found: warn
+          retention-days: 7
