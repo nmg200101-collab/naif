@@ -385,10 +385,10 @@ jobs:
                   stopForeground(STOP_FOREGROUND_REMOVE)
                   stopSelf()
               }'''),
-              ('''        handler.removeCallbacks(recompute)
-                  // Do not extend''','''        if (!monitoring) return
-                  handler.removeCallbacks(recompute)
-                  // Do not extend'''),
+              ('''    private fun scheduleUpdate() {
+                  handler.removeCallbacks(recompute)''','''    private fun scheduleUpdate() {
+                  if (!monitoring) return
+                  handler.removeCallbacks(recompute)'''),
               ('''                    it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
                               !it.hasTransport''','''                    !it.hasTransport'''),
               ('''        if (!VpnPolicyLifecycle.mustRecreate(target, lastPolicy,
@@ -422,11 +422,12 @@ jobs:
                                       if (!monitoring || vpnFd !== fd) -1 else try {
                                           Os.read(fd.fileDescriptor, bytes, 0, bytes.size)
                                       } catch (e: ErrnoException) {
-                                          if (e.errno == OsConstants.EAGAIN || e.errno == OsConstants.EINTR) 0 else throw e
+                                          if (e.errno == OsConstants.EAGAIN || e.errno == OsConstants.EINTR) -2 else throw e
                                       }
                                   }
-                                  if (size < 0) break
-                                  if (size == 0) Thread.sleep(40L) else discardedPackets++
+                                  if (size == -2) Thread.sleep(40L)
+                                  else if (size <= 0) break
+                                  else discardedPackets++
                               }'''),
               ('''                                    closeTunnel()
                                               lastPolicy = null''','''                                    // Keep the old blackhole FD until its replacement is established.
@@ -592,7 +593,7 @@ jobs:
           s = p.read_text()
           marker = "    buildTypes {"
           assert s.count(marker) == 1
-          s = s.replace(marker, marker + '\n        debug { applicationIdSuffix = ".firewalltest"; versionNameSuffix = "-firewalltest-r22" }', 1)
+          s = s.replace(marker, marker + '\n        debug { applicationIdSuffix = ".firewalltest"; versionNameSuffix = "-firewalltest-r23" }', 1)
           p.write_text(s)
           p = Path("app/src/main/AndroidManifest.xml")
           s = p.read_text()
