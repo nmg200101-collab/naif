@@ -233,6 +233,355 @@ jobs:
           }
           ''')
           PY
+      - name: Repair persistent firewall runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          root=Path("app/src/main/java/com/smartscreen/control")
+          tests=Path("app/src/test/java/com/smartscreen/control")
+          def edit(name, replacements):
+              p=root/name
+              s=p.read_text()
+              for a,b in replacements:
+                  if s.count(a)!=1: raise RuntimeError(f"{name}: {s.count(a)} matches for {a[:100]}")
+                  s=s.replace(a,b,1)
+              p.write_text(s)
+          edit("ForegroundAppTracker.kt",[
+              ('    private var lastTransition = 0L','    var lastTransition = 0L\n        private set'),
+              ('''        // Fast foreground updates are optional and use package identities only.
+                  if (ForegroundActivitySignal.fresh())
+                      return ForegroundActivitySignal.activePackage
+          ''',''),
+              ('''        val now = System.currentTimeMillis()
+                  val from''','''        val now = System.currentTimeMillis()
+                  if (now < lastChecked) {
+                      lastChecked = 0L
+                      lastTransition = 0L
+                      lastObservedPackage = null
+                  }
+                  val from'''),
+              ('''            val events = manager.queryEvents(from, now) ?: return null''','''            val events = manager.queryEvents(from, now) ?: run {
+                          lastTransition = 0L
+                          lastObservedPackage = null
+                          return null
+                      }''')
+          ])
+          edit("ForegroundDetectionService.kt",[
+              ('    @Volatile private var lastChangeElapsed = 0L','    @Volatile private var lastChangeElapsed = 0L\n    @Volatile var changedAtWall = 0L\n        private set'),
+              ('        lastChangeElapsed = SystemClock.elapsedRealtime()','        changedAtWall = System.currentTimeMillis()\n        lastChangeElapsed = SystemClock.elapsedRealtime()'),
+              ('''    fun invalidate() {
+                  activePackage = null
+                  lastChangeElapsed = 0L
+              }''','''    fun invalidate() {
+                  activePackage = null
+                  changedAtWall = 0L
+                  lastChangeElapsed = 0L
+              }'''),
+              ('''        connected = false
+                  activePackage = null
+                  lastChangeElapsed = 0L''','''        connected = false
+                  invalidate()''')
+          ])
+          (root/"FirewallRuntimePolicy.kt").write_text('''package com.smartscreen.control
+          
+          /** Conservative reconciliation: old usage history cannot undo a newer window event. */
+          internal object FirewallRuntimePolicy {
+              fun foreground(unlocked: Boolean, usageAccess: Boolean, floor: Long,
+                  usage: String?, usageAt: Long, signal: String?, signalAt: Long, signalFresh: Boolean): String? {
+                  if (!unlocked) return ""
+                  if (!usageAccess) return null
+                  if (signal != null && signalAt >= floor && signalAt > usageAt) {
+                      return if (signalFresh || (usage == signal && usageAt >= floor)) signal else null
+                  }
+                  return if (usageAt > 0L && usageAt >= floor) usage else null
+              }
+          
+              fun shouldStart(explicitApply: Boolean, savedEnabled: Boolean, hasRules: Boolean): Boolean =
+                  hasRules && (explicitApply || savedEnabled)
+          
+              fun needsTunnel(target: Set<String>, installed: Set<String>?, hasFd: Boolean, readerAlive: Boolean): Boolean =
+                  if (target.isEmpty()) hasFd else !hasFd || !readerAlive || target != installed
+          }
+          ''')
+          edit("InternetFirewallVpnService.kt",[
+              ('import java.io.FileInputStream','import android.system.ErrnoException\nimport android.system.Os\nimport android.system.OsConstants'),
+              ('        private const val CHANNEL = "network_firewall_channel"','''        private const val ENABLE_PREFS = "firewall_runtime_state"
+                  private const val ENABLE_KEY = "enabled"
+                  fun requestedEnabled(context: Context): Boolean =
+                      context.getSharedPreferences(ENABLE_PREFS, Context.MODE_PRIVATE).getBoolean(ENABLE_KEY, false)
+                  fun saveEnabled(context: Context, enabled: Boolean) {
+                      context.getSharedPreferences(ENABLE_PREFS, Context.MODE_PRIVATE).edit()
+                          .putBoolean(ENABLE_KEY, enabled).commit()
+                  }
+                  private const val CHANNEL = "network_firewall_channel"'''),
+              ('    private var foregroundGeneration = 0L','    private var foregroundGeneration = 0L\n    private var foregroundFloorWall = 0L'),
+              ('                    foregroundGeneration++\n                    ForegroundActivitySignal.invalidate()','                    foregroundGeneration++\n                    foregroundFloorWall = System.currentTimeMillis()\n                    ForegroundActivitySignal.invalidate()'),
+              ('''            if (!monitoring || BackgroundPolicySelection.list(this@InternetFirewallVpnService).isEmpty()) return
+                      val recentAccessibility = ForegroundActivitySignal.fresh()
+                      if (!pollingForeground && !recentAccessibility) {''','''            if (!monitoring) return
+                      // Independent reconciliation also covers lost network callbacks and dead readers.
+                      scheduleUpdate()
+                      if (!pollingForeground && BackgroundPolicySelection.list(this@InternetFirewallVpnService).isNotEmpty()) {'''),
+              ('''                    val observed = foregroundTracker.current(applicationContext)
+                              handler.post''','''                    val observed = foregroundTracker.current(applicationContext)
+                              val observedAt = foregroundTracker.lastTransition
+                              handler.post'''),
+              ('''                            val confirmed = ForegroundPolicyGuard.effective(screenAllowsForeground(), observed)''','''                            val confirmed = FirewallRuntimePolicy.foreground(
+                                          screenAllowsForeground(), AppNetworkUsage.hasAccess(this@InternetFirewallVpnService),
+                                          foregroundFloorWall, observed, observedAt,
+                                          ForegroundActivitySignal.activePackage, ForegroundActivitySignal.changedAtWall,
+                                          ForegroundActivitySignal.fresh())'''),
+              ('            handler.postDelayed(this, if (recentAccessibility) 2000L else 1000L)','            handler.postDelayed(this, 750L)'),
+              ('''                val confirmed = ForegroundPolicyGuard.effective(screenAllowsForeground(), observed)''','''                val confirmed = if (!screenAllowsForeground()) "" else
+                              if (AppNetworkUsage.hasAccess(this) && ForegroundActivitySignal.changedAtWall >= foregroundFloorWall)
+                                  ForegroundActivitySignal.activePackage else null'''),
+              ('''        if (intent?.action == ACTION_STOP ||
+                      (FirewallSelection.list(this).isEmpty() && BackgroundPolicySelection.list(this).isEmpty())) {
+                      monitoring = false
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (VpnService.prepare(this) != null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  try {
+                      ensureNotification()
+                      monitoring = true''','''        val hasRules = FirewallSelection.list(this).isNotEmpty() || BackgroundPolicySelection.list(this).isNotEmpty()
+                  if (intent?.action == ACTION_STOP ||
+                      !FirewallRuntimePolicy.shouldStart(intent?.action == ACTION_APPLY, requestedEnabled(this), hasRules) ||
+                      VpnService.prepare(this) != null) {
+                      stopProtection()
+                      return START_NOT_STICKY
+                  }
+                  try {
+                      saveEnabled(this, true)
+                      monitoring = true
+                      ensureNotification()'''),
+              ('''        } catch (_: Exception) { stopSelf() }
+                  return START_STICKY
+              }''','''        } catch (_: Exception) {
+                      stopProtection()
+                      return START_NOT_STICKY
+                  }
+                  return START_STICKY
+              }
+          
+              private fun stopProtection() {
+                  // Persist intent before stopping: neither boot nor a delayed recovery may re-enable it.
+                  monitoring = false
+                  saveEnabled(this, false)
+                  updatePending.set(false)
+                  handler.removeCallbacksAndMessages(null)
+                  ForegroundActivitySignal.onChange = null
+                  synchronized(tunnelLock) {
+                      closeTunnel()
+                      lastPolicy = null
+                      transport = "none"
+                      backgroundStatus = "inactive"
+                  }
+                  stopForeground(STOP_FOREGROUND_REMOVE)
+                  stopSelf()
+              }'''),
+              ('''        handler.removeCallbacks(recompute)
+                  // Do not extend''','''        if (!monitoring) return
+                  handler.removeCallbacks(recompute)
+                  // Do not extend'''),
+              ('''                    it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                              !it.hasTransport''','''                    !it.hasTransport'''),
+              ('''        if (!VpnPolicyLifecycle.mustRecreate(target, lastPolicy,
+                          running && vpnFd != null)) {''','''        if (!FirewallRuntimePolicy.needsTunnel(target, lastPolicy, vpnFd != null,
+                          running && drainThread?.isAlive == true)) {'''),
+              ('.setBlocking(true)','.setBlocking(false)'),
+              ('''            val fd = builder.establish() ?: run {''','''            if (!monitoring) return
+                      val fd = builder.establish() ?: run {'''),
+              ('''            // Seamless handover: establish replacement before closing old fd.''','''            if (!monitoring) {
+                          try { fd.close() } catch (_: Exception) {}
+                          return
+                      }
+                      // Seamless handover: establish replacement before closing old fd.'''),
+              ('''            lastPolicy = target
+                      transport = nowTransport
+                      running = true''','''            lastPolicy = accepted.toSet()
+                      transport = nowTransport
+                      running = true'''),
+              ('''                    FileInputStream(fd.fileDescriptor).use { input ->
+                                  val bytes = ByteArray(16384)
+                                  while (!Thread.currentThread().isInterrupted) {
+                                      val size = input.read(bytes)
+                                      if (size <= 0) break
+                                      discardedPackets++
+                                  }
+                              }''','''                    val bytes = ByteArray(16384)
+                              while (!Thread.currentThread().isInterrupted) {
+                                  // Read only while holding the lifecycle lock; this is a nonblocking FD.
+                                  // ParcelFileDescriptor is the sole owner, never FileInputStream.
+                                  val size = synchronized(tunnelLock) {
+                                      if (!monitoring || vpnFd !== fd) -1 else try {
+                                          Os.read(fd.fileDescriptor, bytes, 0, bytes.size)
+                                      } catch (e: ErrnoException) {
+                                          if (e.errno == OsConstants.EAGAIN || e.errno == OsConstants.EINTR) 0 else throw e
+                                      }
+                                  }
+                                  if (size < 0) break
+                                  if (size == 0) Thread.sleep(40L) else discardedPackets++
+                              }'''),
+              ('''                                    closeTunnel()
+                                              lastPolicy = null''','''                                    // Keep the old blackhole FD until its replacement is established.
+                                              // Closing it here would immediately restore direct network routing.
+                                              running = false
+                                              lastPolicy = null'''),
+              ('''        val launch = PendingIntent.getActivity''','''        if (!monitoring) return
+                  val launch = PendingIntent.getActivity'''),
+              ('''        monitoring=false
+                  ForegroundActivitySignal.onChange = null
+                  handler.removeCallbacks(recompute)
+                  tunnelWorker.shutdownNow()
+                  synchronized(tunnelLock) {
+                      closeTunnel()
+                      lastPolicy = null
+                  }
+                  stopSelf()
+                  super.onRevoke()''','''        stopProtection()
+                  super.onRevoke()'''),
+              ('''        handler.removeCallbacks(recompute)
+                  handler.removeCallbacks(foregroundPoll)''','''        handler.removeCallbacksAndMessages(null)''')
+          ])
+          edit("Receivers.kt",[
+              ('''        if (intent.action == Intent.ACTION_BOOT_COMPLETED &&
+                      (FirewallSelection''','''        if (intent.action == Intent.ACTION_BOOT_COMPLETED &&
+                      InternetFirewallVpnService.requestedEnabled(context) &&
+                      (FirewallSelection''')
+          ])
+          edit("MainActivity.kt",[
+              ('''    private fun render() {
+                  val currentSectionKey''','''    private var firewallLiveText: TextView? = null
+              private fun render() {
+                  firewallLiveText = null
+                  val currentSectionKey'''),
+              ('''        if (!::status.isInitialized) return
+                  val active''','''        firewallLiveText?.let { view ->
+                      val enabled = InternetFirewallVpnService.requestedEnabled(this)
+                      val live = InternetFirewallVpnService.running
+                      val observing = InternetFirewallVpnService.monitoring
+                      val count = InternetFirewallVpnService.enforcedPackages.size
+                      view.text = when {
+                          !enabled && !observing && !live -> "○ الحماية متوقفة · القواعد محفوظة"
+                          !enabled -> "◌ جارٍ إيقاف الحماية"
+                          live -> "● VPN نشط · $count تطبيق داخل نفق الحظر"
+                          observing && count == 0 -> "◌ مراقبة نشطة · لا يوجد نفق حظر مؤكد حاليًا"
+                          else -> "⚠ الحماية مطلوبة لكن النفق غير مؤكد"
+                      }
+                      view.setTextColor(if (live && enabled) teal else muted)
+                  }
+                  if (!::status.isInitialized) return
+                  val active'''),
+              ('''        val bgActive=InternetFirewallVpnService.backgroundStatus=="observing" && InternetFirewallVpnService.monitoring
+                  addText(statusCard,if(InternetFirewallVpnService.running)"● جدار الحماية المحلي متصل" else "○ VPN غير نشط أو لا توجد قواعد للشبكة الحالية",11.3f,if(InternetFirewallVpnService.running)teal else muted)
+                  if(backgroundCount>0) addText(statusCard,
+                      if(bgActive)"تتم مراقبة التطبيق الأمامي، وتطبيق حظر الخلفية عند الانتقال بين التطبيقات."
+                      else "قواعد الخلفية لا تُطبَّق قبل تفعيل VPN ومنح إذن إحصاءات الاستخدام.",11f,muted,top=5)''','''        addFirewallControls(statusCard)'''),
+              ('''                            syncInternetProtectionV14()
+                                  }''','''                            syncInternetProtectionV14(blockedNow)
+                                  }'''),
+              ('''                syncInternetProtectionV14()
+                          render()''','''                syncInternetProtectionV14(block)
+                          render()'''),
+              ('''    private fun syncInternetProtectionV14() {
+                  val any=BackgroundPolicySelection.list(this).isNotEmpty() || FirewallSelection.list(this).isNotEmpty()
+                  if(!any || InternetFirewallVpnService.monitoring)updateFirewallService()
+                  else enableFirewallWithConsent()
+              }''','''    private fun syncInternetProtectionV14(adding: Boolean) {
+                  val any=BackgroundPolicySelection.list(this).isNotEmpty() || FirewallSelection.list(this).isNotEmpty()
+                  if(!any || InternetFirewallVpnService.requestedEnabled(this)) updateFirewallService()
+                  else if (adding) enableFirewallWithConsent()
+              }
+          
+              private fun addFirewallControls(c: LinearLayout) {
+                  firewallLiveText = addText(c,"جارٍ قراءة حالة الحماية",11.5f,muted,true,top=7)
+                  val controls = row()
+                  controls.addView(button("تشغيل الحماية",{enableFirewallWithConsent()},true),
+                      LinearLayout.LayoutParams(0,dp(44),1f).apply{marginEnd=dp(4)})
+                  controls.addView(button("إيقاف الحماية",{stopFirewallByUser()}),
+                      LinearLayout.LayoutParams(0,dp(44),1f))
+                  c.addView(controls,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(8)})
+              }
+          
+              private fun stopFirewallByUser() {
+                  InternetFirewallVpnService.saveEnabled(this,false)
+                  try {
+                      startService(Intent(this,InternetFirewallVpnService::class.java).apply {
+                          action=InternetFirewallVpnService.ACTION_STOP
+                      })
+                  } catch (_:Exception) {
+                      stopService(Intent(this,InternetFirewallVpnService::class.java))
+                  }
+                  updateLiveStatus()
+              }'''),
+              ('''        } else updateFirewallService()
+              }
+          
+              private fun updateFirewallService(){''','''        } else updateFirewallService(true)
+              }
+          
+              private fun updateFirewallService(explicitStart:Boolean=false){'''),
+              ('''        val intent=Intent(this,InternetFirewallVpnService::class.java).apply{
+                      action=if(blocked.isEmpty())InternetFirewallVpnService.ACTION_STOP else InternetFirewallVpnService.ACTION_APPLY
+                  }
+                  try{
+                      if(blocked.isEmpty())startService(intent) else startForegroundService(intent)''','''        if(blocked.isEmpty()) { stopFirewallByUser(); return }
+                  if(!explicitStart && !InternetFirewallVpnService.requestedEnabled(this)) return
+                  val intent=Intent(this,InternetFirewallVpnService::class.java).apply{
+                      action=InternetFirewallVpnService.ACTION_APPLY
+                  }
+                  try{
+                      startForegroundService(intent)'''),
+              ('''            if(resultCode==Activity.RESULT_OK)updateFirewallService()''','''            if(resultCode==Activity.RESULT_OK)updateFirewallService(true)''')
+          ])
+          p=root/"MainActivity.kt"
+          s=p.read_text()
+          a=s.index('        val status=if(background) InternetFirewallVpnService.backgroundStatus')
+          b=s.index('        if(background)\n            addText(c,"يعمل حظر الخلفية',a)
+          s=s[:a]+'        addFirewallControls(c)\n'+s[b:]
+          a=s.index('        if(!InternetFirewallVpnService.monitoring && (BackgroundPolicySelection.list(this).isNotEmpty()')
+          b=s.index('        val listCard=card()',a)
+          s=s[:a]+s[b:]
+          p.write_text(s)
+          (tests/"FirewallRuntimePolicyTest.kt").write_text('''package com.smartscreen.control
+          import org.junit.Assert.*
+          import org.junit.Test
+          class FirewallRuntimePolicyTest {
+              @Test fun staleUsageCannotUndoLauncherEvent() {
+                  assertEquals("launcher",FirewallRuntimePolicy.foreground(true,true,100,"selected",110,"launcher",120,true))
+                  assertNull(FirewallRuntimePolicy.foreground(true,true,100,"selected",110,"launcher",120,false))
+              }
+              @Test fun newerUsageWinsAndLockOverrides() {
+                  assertEquals("selected",FirewallRuntimePolicy.foreground(true,true,100,"selected",130,"launcher",120,false))
+                  assertEquals("",FirewallRuntimePolicy.foreground(false,true,100,"selected",130,"selected",140,true))
+              }
+              @Test fun unknownAndPreUnlockEvidenceCannotExempt() {
+                  assertNull(FirewallRuntimePolicy.foreground(true,true,150,"selected",130,null,0,false))
+                  assertNull(FirewallRuntimePolicy.foreground(true,false,100,"selected",130,"selected",140,true))
+              }
+              @Test fun manualStopCannotRestartWithSavedRules() {
+                  assertFalse(FirewallRuntimePolicy.shouldStart(false,false,true))
+                  assertTrue(FirewallRuntimePolicy.shouldStart(true,false,true))
+                  assertTrue(FirewallRuntimePolicy.shouldStart(false,true,true))
+                  assertFalse(FirewallRuntimePolicy.shouldStart(true,true,false))
+              }
+              @Test fun lostReaderRecoversAndEmptyPolicyClosesEvenIfNotRunning() {
+                  val selected=setOf("a")
+                  assertTrue(FirewallRuntimePolicy.needsTunnel(selected,selected,true,false))
+                  assertTrue(FirewallRuntimePolicy.needsTunnel(emptySet(),selected,true,false))
+                  assertFalse(FirewallRuntimePolicy.needsTunnel(selected,selected,true,true))
+                  assertTrue(FirewallRuntimePolicy.needsTunnel(selected,emptySet(),true,true))
+              }
+          }
+          ''')
+          print("Applied persistent stop, nonblocking TUN, watchdog, foreground reconciliation and live controls.")
+          PY
       - name: Isolate private debug build
         shell: bash
         run: |
@@ -243,7 +592,7 @@ jobs:
           s = p.read_text()
           marker = "    buildTypes {"
           assert s.count(marker) == 1
-          s = s.replace(marker, marker + '\n        debug { applicationIdSuffix = ".firewalltest"; versionNameSuffix = "-firewalltest" }', 1)
+          s = s.replace(marker, marker + '\n        debug { applicationIdSuffix = ".firewalltest"; versionNameSuffix = "-firewalltest-r22" }', 1)
           p.write_text(s)
           p = Path("app/src/main/AndroidManifest.xml")
           s = p.read_text()
