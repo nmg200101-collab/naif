@@ -1161,16 +1161,15 @@ jobs:
             exit 1
           fi
           tools="$(dirname "$manager")"
-          {
-            printf 'ANDROID_HOME=%s\n' "$sdk"
-            printf 'ANDROID_SDK_ROOT=%s\n' "$sdk"
-          } >> "$GITHUB_ENV"
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
           printf '%s\n' "$tools" "$sdk/platform-tools" "$sdk/emulator" >> "$GITHUB_PATH"
           export ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk"
           "$manager" --version | tee smoke/sdk-version.txt
           test -x "$tools/avdmanager"
           unzip -Z1 smoke/main/app-debug.apk > smoke/apk-entries.txt
-          grep -Eq '^lib/x86_64/[^/]+\.so        shell: bash
+          grep -Eq '^lib/x86_64/[^/]+\.so$' smoke/apk-entries.txt
+      - name: Start Android 12 emulator
+        shell: bash
         run: |
           set -euo pipefail
           test -e /dev/kvm
@@ -1181,49 +1180,6 @@ jobs:
           command -v adb
           command -v emulator
           emulator -accel-check
-          echo no | avdmanager create avd --force --name sc-final-api31 --package "system-images;android-31;google_apis;x86_64"
-          emulator -avd sc-final-api31 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > smoke/emulator.log 2>&1 &
-          timeout 300 adb wait-for-device
-          for i in $(seq 1 100); do
-            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == "1" ]]; then break; fi
-            sleep 3
-          done
-          [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == "1" ]]
-          [[ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" == "31" ]]
-      - name: Exercise actual Firestack JNI on Android 12
-        shell: bash
-        run: |
-          set -euo pipefail
-          adb install -t smoke/main/app-debug.apk
-          adb install -t smoke/test/app-debug-androidTest.apk
-          target="$(adb shell pm list instrumentation | tr -d '\r' | awk '/FirestackNativeSmoke/ {sub(/^instrumentation:/,"",$1); print $1}')"
-          test -n "$target"
-          timeout 90 adb shell am instrument -w -r "$target" | tee smoke/instrumentation.txt
-          grep -q 'SC_NATIVE_SMOKE_OK=1' smoke/instrumentation.txt
-          grep -q 'INSTRUMENTATION_CODE: -1' smoke/instrumentation.txt
-      - name: Preserve runtime diagnostics
-        if: always()
-        shell: bash
-        run: |
-          adb logcat -d -t 1000 > smoke/logcat.txt || true
-          adb emu kill || true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: sc-final-android12-native-smoke-report
-          path: |
-            smoke/*.txt
-            smoke/emulator.log
-          if-no-files-found: warn
-          retention-days: 7
- smoke/apk-entries.txt
-      - name: Start Android 12 emulator
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -e /dev/kvm
-          sudo chmod 666 /dev/kvm
-          sdkmanager "platform-tools" "emulator" "system-images;android-31;google_apis;x86_64"
           echo no | avdmanager create avd --force --name sc-final-api31 --package "system-images;android-31;google_apis;x86_64"
           emulator -avd sc-final-api31 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > smoke/emulator.log 2>&1 &
           timeout 300 adb wait-for-device
