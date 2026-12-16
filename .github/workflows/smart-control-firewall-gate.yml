@@ -583,6 +583,156 @@ jobs:
           ''')
           print("Applied persistent stop, nonblocking TUN, watchdog, foreground reconciliation and live controls.")
           PY
+      - name: SC-FINAL stable flow gate (adapter contract only, not enabled)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > app/src/main/java/com/smartscreen/control/StableFlowGate.kt <<'KOTLIN'
+          package com.smartscreen.control
+          
+          /**
+           * SC-FINAL integration boundary. Not a TUN engine.
+           * A native adapter must associate each connection with its lease, check it
+           * before forwarding in either direction, and close every revoked connection.
+           * No policy change here recreates the TUN. No DNS or payload data is stored.
+           */
+          internal class StableFlowGate(private val maxFlows: Int = 4096) {
+              init { require(maxFlows > 0) }
+              data class Lease internal constructor(val uid: Int, val serial: Long)
+              private data class Policy(val full: Set<Int>, val background: Set<Int>,
+                  val foreground: Int?) {
+                  fun permits(uid: Int): Boolean = uid >= 0 && uid !in full &&
+                      (uid !in background || uid == foreground)
+              }
+              private var revision = -1L
+              private var policy: Policy? = null
+              private var serial = 0L
+              private val active = LinkedHashMap<Long, Lease>()
+          
+              // Return revoked leases to the adapter for immediate teardown.
+              // Never accept an older asynchronous foreground/network observation.
+              @Synchronized fun apply(version: Long, full: Set<Int>, background: Set<Int>,
+                  foregroundUid: Int?, foregroundVerified: Boolean, screenUnlocked: Boolean): List<Lease> {
+                  if (version < 0 || version <= revision) return emptyList()
+                  revision = version
+                  val next = Policy(full.toSet(), background.toSet(),
+                      foregroundUid?.takeIf { it >= 0 && foregroundVerified && screenUnlocked })
+                  policy = next
+                  val revoked = active.values.filterNot { next.permits(it.uid) }
+                  revoked.forEach { active.remove(it.serial) }
+                  return revoked
+              }
+          
+              @Synchronized fun admit(uid: Int?): Lease? {
+                  if (uid == null || policy?.permits(uid) != true ||
+                      active.size >= maxFlows || serial == Long.MAX_VALUE) return null
+                  val lease = Lease(uid, ++serial)
+                  active[lease.serial] = lease
+                  return lease
+              }
+          
+              @Synchronized fun permits(lease: Lease): Boolean =
+                  active[lease.serial] == lease && policy?.permits(lease.uid) == true
+          
+              @Synchronized fun finish(lease: Lease) {
+                  if (active[lease.serial] == lease) active.remove(lease.serial)
+              }
+          
+              // Revoke everything on stop, VPN permission loss, or native engine failure.
+              // Preserve the revision floor; only a fresh snapshot can restart admission.
+              @Synchronized fun invalidate(): List<Lease> {
+                  val revoked = active.values.toList()
+                  active.clear()
+                  policy = null
+                  return revoked
+              }
+          }
+          KOTLIN
+          cat > app/src/test/java/com/smartscreen/control/StableFlowGateTest.kt <<'KOTLIN'
+          package com.smartscreen.control
+          
+          import org.junit.Assert.*
+          import org.junit.Test
+          
+          class StableFlowGateTest {
+              @Test fun startupAndUnknownUidFailClosed() {
+                  val g = StableFlowGate()
+                  assertNull(g.admit(12001))
+                  g.apply(0, emptySet(), emptySet(), null, false, true)
+                  assertNull(g.admit(null))
+                  assertNull(g.admit(-1))
+                  assertNotNull(g.admit(12001))
+              }
+              @Test fun backgroundTransitionRevokesOnlySelectedConnections() {
+                  val g = StableFlowGate()
+                  g.apply(1, emptySet(), setOf(1,2), 1, true, true)
+                  val selected = g.admit(1)!!
+                  val other = g.admit(3)!!
+                  assertNull(g.admit(2))
+                  assertEquals(listOf(selected), g.apply(2, emptySet(),setOf(1,2),2,true,true))
+                  assertFalse(g.permits(selected))
+                  assertTrue(g.permits(other))
+                  assertNotNull(g.admit(2))
+              }
+              @Test fun reopeningNeverResurrectsOldLease() {
+                  val g = StableFlowGate()
+                  g.apply(1, emptySet(),setOf(1),1,true,true)
+                  val old = g.admit(1)!!
+                  g.apply(2,emptySet(),setOf(1),null,false,true)
+                  g.apply(3,emptySet(),setOf(1),1,true,true)
+                  val fresh = g.admit(1)!!
+                  assertNotEquals(old.serial, fresh.serial)
+                  assertFalse(g.permits(old))
+                  g.finish(old)
+                  assertTrue(g.permits(fresh))
+              }
+              @Test fun staleObservationCannotReopenBlockedFlow() {
+                  val g = StableFlowGate()
+                  g.apply(2,emptySet(),setOf(1),null,false,true)
+                  g.apply(1,emptySet(),setOf(1),1,true,true)
+                  g.apply(2,emptySet(),setOf(1),1,true,true)
+                  assertNull(g.admit(1))
+              }
+              @Test fun lockAndUnverifiedForegroundNeverExempt() {
+                  val g = StableFlowGate()
+                  g.apply(1,emptySet(),setOf(1),1,true,false)
+                  assertNull(g.admit(1))
+                  g.apply(2,emptySet(),setOf(1),1,false,true)
+                  assertNull(g.admit(1))
+              }
+              @Test fun fullBlockOverridesForeground() {
+                  val g = StableFlowGate()
+                  g.apply(1,setOf(1),setOf(1),1,true,true)
+                  assertNull(g.admit(1))
+              }
+              @Test fun invalidationAndFreshRestart() {
+                  val g = StableFlowGate()
+                  g.apply(1,emptySet(),emptySet(),null,false,true)
+                  val old = g.admit(1)!!
+                  assertEquals(listOf(old), g.invalidate())
+                  assertFalse(g.permits(old))
+                  g.apply(1,emptySet(),emptySet(),null,false,true)
+                  assertNull(g.admit(1))
+                  g.apply(2,emptySet(),emptySet(),null,false,true)
+                  assertNotNull(g.admit(1))
+              }
+              @Test fun flowLimitAndCompletion() {
+                  val g = StableFlowGate(1)
+                  g.apply(1,emptySet(),emptySet(),null,false,true)
+                  val first = g.admit(1)!!
+                  assertNull(g.admit(2))
+                  g.finish(first)
+                  assertNotNull(g.admit(2))
+              }
+              @Test fun policySetsAreDefensivelyCopied() {
+                  val g = StableFlowGate()
+                  val full = mutableSetOf(1)
+                  g.apply(1,full,emptySet(),null,false,true)
+                  full.clear()
+                  assertNull(g.admit(1))
+              }
+          }
+          KOTLIN
       - name: Isolate private debug build
         shell: bash
         run: |
