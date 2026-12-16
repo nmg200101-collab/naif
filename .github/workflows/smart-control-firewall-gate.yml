@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
 concurrency:
   group: smart-control-firewall-gate
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   firewall-test:
     runs-on: ubuntu-latest
@@ -1169,26 +1169,44 @@ jobs:
           unzip -Z1 smoke/main/app-debug.apk > smoke/apk-entries.txt
           grep -Eq '^lib/x86_64/[^/]+\.so$' smoke/apk-entries.txt
       - name: Start Android 12 emulator
+        timeout-minutes: 15
         shell: bash
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
+          mkdir -p smoke
+          stage=preflight
+          trap 'rc=$?; if (( rc != 0 )); then printf "FAILED stage=%s exit=%s\n" "$stage" "$rc" | tee -a smoke/boot-status.txt; tail -n 100 smoke/emulator.log 2>/dev/null || true; fi' EXIT
           test -e /dev/kvm
           sudo chmod 666 /dev/kvm
           command -v sdkmanager
           command -v avdmanager
-          sdkmanager "platform-tools" "emulator" "system-images;android-31;google_apis;x86_64"
+          stage=sdk-install
+          timeout --kill-after=10s 480s sdkmanager "platform-tools" "emulator" "system-images;android-31;google_apis;x86_64" 2>&1 | tee smoke/sdk-install.txt
           command -v adb
           command -v emulator
-          emulator -accel-check
-          echo no | avdmanager create avd --force --name sc-final-api31 --package "system-images;android-31;google_apis;x86_64"
-          emulator -avd sc-final-api31 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > smoke/emulator.log 2>&1 &
-          timeout 300 adb wait-for-device
-          for i in $(seq 1 100); do
-            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == "1" ]]; then break; fi
+          stage=acceleration-check
+          emulator -version > smoke/emulator-version.txt 2>&1
+          emulator -accel-check 2>&1 | tee smoke/acceleration.txt
+          stage=avd-create
+          timeout --kill-after=5s 60s avdmanager create avd --force --name sc-final-api31 --package "system-images;android-31;google_apis;x86_64" <<< no 2>&1 | tee smoke/avd-create.txt
+          stage=emulator-start
+          timeout --kill-after=5s 30s adb start-server
+          emulator -avd sc-final-api31 -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > smoke/emulator.log 2>&1 &
+          pid=$!
+          printf '%s\n' "$pid" > smoke/emulator-pid.txt
+          stage=boot-wait
+          booted=0
+          deadline=$((SECONDS + 420))
+          while (( SECONDS < deadline )); do
+            if ! kill -0 "$pid" 2>/dev/null; then echo 'Emulator process exited before boot' >&2; exit 1; fi
+            state="$(timeout --kill-after=2s 8s adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            if [[ "$state" == "1" ]]; then booted=1; break; fi
             sleep 3
           done
-          [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == "1" ]]
-          [[ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" == "31" ]]
+          [[ "$booted" == "1" ]]
+          stage=api-verification
+          [[ "$(timeout --kill-after=2s 10s adb -s emulator-5554 shell getprop ro.build.version.sdk | tr -d '\r')" == "31" ]]
+          printf '%s\n' 'Android API 31 boot completed' | tee smoke/boot-status.txt
       - name: Exercise actual Firestack JNI on Android 12
         shell: bash
         run: |
@@ -1202,10 +1220,16 @@ jobs:
           grep -q 'INSTRUMENTATION_CODE: -1' smoke/instrumentation.txt
       - name: Preserve runtime diagnostics
         if: always()
+        timeout-minutes: 2
         shell: bash
         run: |
-          adb logcat -d -t 1000 > smoke/logcat.txt || true
-          adb emu kill || true
+          mkdir -p smoke
+          if command -v adb >/dev/null; then
+            timeout --kill-after=3s 12s adb devices -l > smoke/adb-devices.txt 2>&1 || true
+            timeout --kill-after=3s 20s adb -s emulator-5554 logcat -d -t 1000 > smoke/logcat.txt 2>&1 || true
+            timeout --kill-after=3s 10s adb -s emulator-5554 emu kill > smoke/emulator-stop.txt 2>&1 || true
+          fi
+          if [[ -s smoke/emulator.log ]]; then tail -n 120 smoke/emulator.log || true; fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
