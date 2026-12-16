@@ -951,10 +951,87 @@ jobs:
           assert s.count(marker) == 1
           p.write_text(s.replace(marker, 'android:label="التحكم الذكي - اختبار الحظر"', 1))
           PY
+      - name: SC-FINAL prepare Android 12 JNI smoke instrumentation (no network)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/androidTest/java/com/smartscreen/control
+          cat > app/src/debug/java/com/smartscreen/control/FirestackSmokeProbe.kt <<'KOTLIN'
+          package com.smartscreen.control
+          
+          import com.celzero.firestack.backend.Backend
+          import com.celzero.firestack.intra.Intra
+          
+          /** Executed on Android, never in the production VPN service. No network access. */
+          object FirestackSmokeProbe {
+              fun run() {
+                  // Exercise JNI entry points, including actual native Mark allocation.
+                  Intra.build(false)
+                  val registry = FirestackFlowRegistry()
+                  val port = FirestackNativePort(registry)
+                  check(port.decide("before-start", 12001).getPIDCSV() == Backend.Block)
+                  registry.setReady(true)
+                  registry.update(1, emptySet(), setOf(12001, 12002), 12001, true, true)
+                  val allowed = port.decide("foreground-1", 12001)
+                  check(allowed.getPIDCSV() == Backend.Exit)
+                  check(allowed.getCID() == "foreground-1")
+                  check(allowed.getUID() == "12001")
+                  check(port.decide("background-2", 12002).getPIDCSV() == Backend.Block)
+                  check(port.decide("unidentified", null).getPIDCSV() == Backend.Block)
+                  check(port.decide("other", 13000).getPIDCSV() == Backend.Exit)
+                  check(registry.update(2, emptySet(), setOf(12001,12002), null, false, false) ==
+                      listOf("foreground-1"))
+                  check(registry.needsCloseAfterNativeOpen("foreground-1"))
+                  check(!registry.needsCloseAfterNativeOpen("other"))
+                  check(port.decide("background-1", 12001).getPIDCSV() == Backend.Block)
+                  registry.update(3, emptySet(), setOf(12001,12002), 12001, true, true)
+                  check(port.decide("foreground-new", 12001).getPIDCSV() == Backend.Exit)
+                  check(registry.needsCloseAfterNativeOpen("foreground-1"))
+                  registry.setReady(false)
+                  check(port.decide("after-stop", 13000).getPIDCSV() == Backend.Block)
+              }
+          }
+          KOTLIN
+          cat > app/src/androidTest/java/com/smartscreen/control/FirestackNativeSmoke.kt <<'KOTLIN'
+          package com.smartscreen.control
+          
+          import android.app.Activity
+          import android.app.Instrumentation
+          import android.os.Build
+          import android.os.Bundle
+          
+          class FirestackNativeSmoke : Instrumentation() {
+              override fun onCreate(arguments: Bundle?) {
+                  super.onCreate(arguments)
+                  start()
+              }
+              override fun onStart() {
+                  val result = Bundle()
+                  try {
+                      check(Build.VERSION.SDK_INT == 31) { "Expected Android 12 API 31" }
+                      FirestackSmokeProbe.run()
+                      result.putString("SC_NATIVE_SMOKE_OK", "1")
+                      finish(Activity.RESULT_OK, result)
+                  } catch (t: Throwable) {
+                      result.putString("SC_NATIVE_SMOKE_OK", "0")
+                      result.putString("error", t.javaClass.name + ": " + t.message)
+                      finish(Activity.RESULT_CANCELED, result)
+                  }
+              }
+          }
+          KOTLIN
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("app/build.gradle.kts")
+          s=p.read_text()
+          marker="    defaultConfig {"
+          assert s.count(marker)==1
+          p.write_text(s.replace(marker,marker+'\n        testInstrumentationRunner = "com.smartscreen.control.FirestackNativeSmoke"',1))
+          PY
       - name: Verify no release and run unit tests
         run: |
           set -euo pipefail
-          gradle :app:testDebugUnitTest :app:assembleDebug --stacktrace --no-daemon
+          gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace --no-daemon
       - name: Export checked source for private review
         shell: bash
         run: |
@@ -972,6 +1049,13 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 7
+      - name: Export native smoke instrumentation APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: sc-final-native-smoke-test-apk
+          path: app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          if-no-files-found: error
+          retention-days: 3
       - name: Upload unit test reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -1035,5 +1119,62 @@ jobs:
             audit/*.pom
             audit/SHA256SUMS
             audit/upstream.sha256
+          if-no-files-found: warn
+          retention-days: 7
+  firestack-android12-smoke:
+    needs: firewall-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: smart-control-firewall-test-apk
+          path: smoke/main
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc-final-native-smoke-test-apk
+          path: smoke/test
+      - name: Start Android 12 emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -e /dev/kvm
+          sudo chmod 666 /dev/kvm
+          sdkmanager "platform-tools" "emulator" "system-images;android-31;google_apis;x86_64"
+          echo no | avdmanager create avd --force --name sc-final-api31 --package "system-images;android-31;google_apis;x86_64"
+          emulator -avd sc-final-api31 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > smoke/emulator.log 2>&1 &
+          timeout 300 adb wait-for-device
+          for i in $(seq 1 100); do
+            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == "1" ]]; then break; fi
+            sleep 3
+          done
+          [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == "1" ]]
+          [[ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" == "31" ]]
+      - name: Exercise actual Firestack JNI on Android 12
+        shell: bash
+        run: |
+          set -euo pipefail
+          adb install -t smoke/main/app-debug.apk
+          adb install -t smoke/test/app-debug-androidTest.apk
+          target="$(adb shell pm list instrumentation | tr -d '\r' | awk '/FirestackNativeSmoke/ {sub(/^instrumentation:/,"",$1); print $1}')"
+          test -n "$target"
+          timeout 90 adb shell am instrument -w -r "$target" | tee smoke/instrumentation.txt
+          grep -q 'SC_NATIVE_SMOKE_OK=1' smoke/instrumentation.txt
+          grep -q 'INSTRUMENTATION_CODE: -1' smoke/instrumentation.txt
+      - name: Preserve runtime diagnostics
+        if: always()
+        shell: bash
+        run: |
+          adb logcat -d -t 1000 > smoke/logcat.txt || true
+          adb emu kill || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc-final-android12-native-smoke-report
+          path: |
+            smoke/*.txt
+            smoke/emulator.log
           if-no-files-found: warn
           retention-days: 7
