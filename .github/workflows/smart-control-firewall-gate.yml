@@ -759,6 +759,180 @@ jobs:
               }
           }
           KOTLIN
+      - name: SC-FINAL native Firestack adapter (debug compile, no activation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app/libs app/src/debug/java/com/smartscreen/control
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 'https://repo.maven.apache.org/maven2/com/celzero/firestack/8134609734/firestack-8134609734.aar' -o app/libs/firestack-audited.aar
+          echo '6423d1de8a793e191d8120a4377da57dd934c5dd04da645730ba7eee77568481  app/libs/firestack-audited.aar' | sha256sum --check
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("app/build.gradle.kts")
+          s=p.read_text()
+          marker="dependencies {"
+          assert s.count(marker)==1
+          p.write_text(s.replace(marker, marker+'\n    debugImplementation(files("libs/firestack-audited.aar"))',1))
+          PY
+          cat > app/src/main/java/com/smartscreen/control/FirestackFlowRegistry.kt <<'KOTLIN'
+          package com.smartscreen.control
+          
+          /**
+           * Connection IDs are native-engine session IDs, not destinations.
+           * Callers must serialize native close requests off the native callbacks.
+           * Never send an empty CSV to closeConns: upstream treats it as close-all.
+           */
+          internal class FirestackFlowRegistry {
+              private val gate = StableFlowGate()
+              private val flows = mutableMapOf<String, StableFlowGate.Lease>()
+              private var ready = false
+          
+              @Synchronized fun update(version: Long, full: Set<Int>, background: Set<Int>,
+                  foreground: Int?, verified: Boolean, unlocked: Boolean): List<String> {
+                  val revoked = gate.apply(version, full, background, foreground, verified, unlocked).toSet()
+                  // The gate alone decides whether an observation is fresh.
+                  val ids = flows.filterValues { it in revoked }.keys.toList()
+                  ids.forEach { flows.remove(it) }
+                  return ids
+              }
+          
+              @Synchronized fun setReady(value: Boolean): List<String> {
+                  ready = value
+                  if (value) return emptyList()
+                  val ids = flows.keys.toList()
+                  flows.clear()
+                  gate.invalidate()
+                  return ids
+              }
+          
+              @Synchronized fun admit(cid: String, uid: Int?): Boolean {
+                  if (!ready || !validId(cid) || flows.containsKey(cid)) return false
+                  val lease = gate.admit(uid) ?: return false
+                  flows[cid] = lease
+                  return true
+              }
+          
+              // postFlow may arrive AFTER an earlier closeConns request found nothing.
+              // Reissue the close on a worker, not from the Go callback itself.
+              @Synchronized fun needsCloseAfterNativeOpen(cid: String): Boolean =
+                  validId(cid) && (!ready || flows[cid]?.let { gate.permits(it) } != true)
+          
+              @Synchronized fun finished(cid: String) {
+                  flows.remove(cid)?.let { gate.finish(it) }
+              }
+          
+              companion object {
+                  fun validId(id: String): Boolean = id.isNotEmpty() &&
+                      id.length <= 256 && id.none { it == ',' || it.isWhitespace() || it.isISOControl() }
+                  fun closeCsv(ids: Collection<String>): String? {
+                      require(ids.all { validId(it) })
+                      return ids.distinct().joinToString(",").takeIf { it.isNotEmpty() }
+                  }
+              }
+          }
+          KOTLIN
+          cat > app/src/debug/java/com/smartscreen/control/FirestackNativePort.kt <<'KOTLIN'
+          package com.smartscreen.control
+          
+          import com.celzero.firestack.backend.Backend
+          import com.celzero.firestack.intra.Mark
+          import com.celzero.firestack.intra.Tunnel
+          
+          /**
+           * Compiled against the exact audited AAR, debug only.
+           * The service does NOT instantiate this adapter yet. No native loading in tests.
+           * A future Bridge must resolve UID, supply a unique CID, handle DNS and protect
+           * sockets; policy and postFlow closure must be dispatched on a native worker.
+           */
+          internal class FirestackNativePort(private val registry: FirestackFlowRegistry) {
+              fun decide(cid: String, uid: Int?): Mark {
+                  val allow = registry.admit(cid, uid)
+                  return Mark().apply {
+                      setPIDCSV(if (allow) Backend.Exit else Backend.Block)
+                      setCID(cid)
+                      setUID((uid ?: -1).toString())
+                  }
+              }
+          
+              // Empty lists are no-ops. Return the actual upstream acknowledgement,
+              // not a fabricated claim that all requested sessions are closed.
+              fun close(tunnel: Tunnel, ids: Collection<String>): Set<String> {
+                  val csv = FirestackFlowRegistry.closeCsv(ids) ?: return emptySet()
+                  check(tunnel.isConnected) { "Native tunnel not connected" }
+                  return tunnel.closeConns(csv).split(',').map { it.trim() }
+                      .filter { it.isNotEmpty() }.toSet()
+              }
+          }
+          KOTLIN
+          cat > app/src/test/java/com/smartscreen/control/FirestackFlowRegistryTest.kt <<'KOTLIN'
+          package com.smartscreen.control
+          
+          import org.junit.Assert.*
+          import org.junit.Test
+          
+          class FirestackFlowRegistryTest {
+              private fun ready(): FirestackFlowRegistry = FirestackFlowRegistry().also {
+                  it.setReady(true)
+                  it.update(1,emptySet(),setOf(1,2),1,true,true)
+              }
+              @Test fun revokesOnlyBlockedOwner() {
+                  val r = ready()
+                  assertTrue(r.admit("c1",1))
+                  assertTrue(r.admit("c3",3))
+                  assertFalse(r.admit("c2",2))
+                  assertEquals(listOf("c1"),r.update(2,emptySet(),setOf(1,2),2,true,true))
+                  assertFalse(r.needsCloseAfterNativeOpen("c3"))
+                  assertTrue(r.admit("new2",2))
+              }
+              @Test fun lateNativeOpenNeedsSecondClose() {
+                  val r = ready()
+                  assertTrue(r.admit("old",1))
+                  assertEquals(listOf("old"),r.update(2,emptySet(),setOf(1),null,false,true))
+                  assertTrue(r.needsCloseAfterNativeOpen("old"))
+                  r.update(3,emptySet(),setOf(1),1,true,true)
+                  assertTrue(r.needsCloseAfterNativeOpen("old"))
+                  assertTrue(r.admit("fresh",1))
+                  assertFalse(r.needsCloseAfterNativeOpen("fresh"))
+              }
+              @Test fun stalePolicyDoesNotGrantAccess() {
+                  val r = ready()
+                  r.update(2,emptySet(),setOf(1),null,false,true)
+                  r.update(1,emptySet(),setOf(1),1,true,true)
+                  assertFalse(r.admit("old",1))
+              }
+              @Test fun disconnectInvalidatesAllAndRequiresFreshPolicy() {
+                  val r=ready()
+                  assertTrue(r.admit("old",1))
+                  assertEquals(listOf("old"),r.setReady(false))
+                  assertTrue(r.needsCloseAfterNativeOpen("old"))
+                  r.setReady(true)
+                  assertFalse(r.admit("new",1))
+                  r.update(2,emptySet(),setOf(1),1,true,true)
+                  assertTrue(r.admit("new",1))
+              }
+              @Test fun unknownOwnerAndDuplicateCidDenied() {
+                  val r=ready()
+                  assertFalse(r.admit("unknown",null))
+                  assertTrue(r.admit("same",1))
+                  assertFalse(r.admit("same",3))
+              }
+              @Test fun neverProduceCloseAllCommand() {
+                  assertNull(FirestackFlowRegistry.closeCsv(emptyList()))
+                  assertEquals("a,b", FirestackFlowRegistry.closeCsv(listOf("a","b","a")))
+                  try {
+                      FirestackFlowRegistry.closeCsv(listOf("a,b"))
+                      fail("invalid id accepted")
+                  } catch (_: IllegalArgumentException) {}
+              }
+              @Test fun completedSessionIsRemoved() {
+                  val r=ready()
+                  assertTrue(r.admit("a",1))
+                  r.finished("a")
+                  assertTrue(r.needsCloseAfterNativeOpen("a"))
+                  assertTrue(r.update(2,emptySet(),setOf(1),null,false,true).isEmpty())
+              }
+          }
+          KOTLIN
       - name: Isolate private debug build
         shell: bash
         run: |
