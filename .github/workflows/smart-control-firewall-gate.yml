@@ -733,6 +733,32 @@ jobs:
               }
           }
           KOTLIN
+      - name: SC-FINAL Android connection owner bridge (not activated)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > app/src/main/java/com/smartscreen/control/AndroidFlowOwner.kt <<'KOTLIN'
+          package com.smartscreen.control
+          
+          import android.net.ConnectivityManager
+          import android.os.Build
+          import java.net.InetSocketAddress
+          
+          /** Resolve only outbound TCP/UDP tuples captured by our own active VPN. */
+          internal class AndroidFlowOwner(private val connectivity: ConnectivityManager) {
+              fun resolve(protocol: Int, local: InetSocketAddress, remote: InetSocketAddress): Int? {
+                  if (Build.VERSION.SDK_INT < 29 || (protocol != 6 && protocol != 17)) return null
+                  if (local.isUnresolved || remote.isUnresolved || local.port == 0 || remote.port == 0) return null
+                  return try {
+                      connectivity.getConnectionOwnerUid(protocol, local, remote).takeIf { it >= 0 }
+                  } catch (_: SecurityException) {
+                      null
+                  } catch (_: IllegalArgumentException) {
+                      null
+                  }
+              }
+          }
+          KOTLIN
       - name: Isolate private debug build
         shell: bash
         run: |
@@ -778,5 +804,62 @@ jobs:
         with:
           name: smart-control-firewall-test-reports
           path: app/build/test-results/testDebugUnitTest/*.xml
+          if-no-files-found: warn
+          retention-days: 7
+  firestack-library-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    env:
+      FIRESTACK_VERSION: '8134609734'
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Fetch exact upstream Android library from Maven Central
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p audit
+          base="https://repo.maven.apache.org/maven2/com/celzero/firestack/${FIRESTACK_VERSION}/firestack-${FIRESTACK_VERSION}"
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 "$base.aar" -o audit/firestack.aar
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 "$base.pom" -o audit/firestack.pom
+          sha256sum audit/firestack.aar audit/firestack.pom > audit/SHA256SUMS
+          if curl --fail --silent --show-error --location --max-time 30 "$base.aar.sha256" -o audit/upstream.sha256; then
+            expected="$(awk 'NR==1 {print $1}' audit/upstream.sha256)"
+            [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]]
+            printf '%s  %s\n' "$expected" audit/firestack.aar | sha256sum -c -
+          else
+            echo 'No publisher SHA-256 endpoint; recorded local digest only. No runtime approval.' > audit/integrity-note.txt
+          fi
+      - name: Inspect library ABI and exported Java API without loading native code
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -tq audit/firestack.aar
+          unzip -Z1 audit/firestack.aar > audit/archive-entries.txt
+          unzip -p audit/firestack.aar classes.jar > audit/classes.jar
+          jar tf audit/classes.jar > audit/java-classes.txt
+          grep -q '^jni/arm64-v8a/.*\.so$' audit/archive-entries.txt
+          grep -E '^jni/[^/]+/[^/]+\.so$' audit/archive-entries.txt > audit/native-entries.txt
+          grep -E '^com/celzero/firestack/(intra|backend|settings)/[^/$]+\.class$' audit/java-classes.txt | sed 's/\.class$//;s|/|.|g' > audit/api-classes.txt
+          test -s audit/api-classes.txt
+          while IFS= read -r cls; do
+            javap -classpath audit/classes.jar -public "$cls"
+          done < audit/api-classes.txt > audit/java-api.txt
+          grep -Ein 'connect|disconnect|close|endconn|flow|protect|socket|mark|listener|uid' audit/java-api.txt > audit/connection-api-index.txt
+          printf '%s\n' 'Static inspection only. Android 12 compatibility, native load, license/dependency review, VPN forwarding and per-flow revocation remain unverified.' > audit/STATUS.txt
+      - name: Preserve API evidence, no deployment
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sc-final-firestack-api-audit
+          path: |
+            audit/*.txt
+            audit/*.pom
+            audit/SHA256SUMS
+            audit/upstream.sha256
           if-no-files-found: warn
           retention-days: 7
